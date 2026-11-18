@@ -11,6 +11,7 @@ import FreeCADGui
 Gui = FreeCADGui
 from PySide import QtGui
 import math
+import Part
 import pivy.coin as coin
 import utilities
 import FoamCutViewProviders
@@ -21,6 +22,8 @@ from utilities import getIconPath, setPickStyle, UNPICKABLE, FC_TYPES_TO_ROUTE, 
 # - Colors of the route visualizations
 ROUTE_COLOR = (1, 0, 0)
 WIRE_MODEL_COLOR = (0, 0, 1)
+PROBLEM_COLOR = (1, 0, 0)
+PROBLEM_TRANSPARENCY = 0.65
 
 
 class RouteTaskPanel(BaseTaskPanel):
@@ -76,7 +79,15 @@ class RouteTaskPanel(BaseTaskPanel):
             self.setStatus(str(error), True)
             return
 
-        self.setStatus("Route preview updated.", False)
+        problems = list(getattr(self.obj, "Collisions", []))
+        try:
+            self.obj.ViewObject.signalChangeIcon()
+        except Exception:
+            pass
+        if problems:
+            self.setStatus("Route built with problems:\n" + "\n".join(problems), True)
+        else:
+            self.setStatus("Route preview updated.", False)
 
     def reject(self):
         doc = self._doc
@@ -123,6 +134,10 @@ class WireRouteVP(FoamCutViewProviders.FoamCutBaseViewProvider):
             self.ViewObject.addProperty("App::PropertyBool", "ShowWirePath", "Task",
                                         "Show wire position near the model profiles").ShowWirePath = False
 
+        if not hasattr(self.ViewObject, "ShowProblems"):
+            self.ViewObject.addProperty("App::PropertyBool", "ShowProblems", "Task",
+                                        "Show surfaces that collide or leave the machine").ShowProblems = True
+
         self.node = coin.SoGroup()
 
         self.drawRoute()
@@ -149,6 +164,58 @@ class WireRouteVP(FoamCutViewProviders.FoamCutBaseViewProvider):
                     pauses.append([self.Object.Offset_R[idx], float(dur)])
 
                 self.node.addChild(self.drawPauses(pauses))
+
+            self.drawProblemSurfaces(self.Object, self.Object.Offset_L, self.Object.Offset_R, breaks)
+
+    def drawProblemSurfaces(self, route, points_L, points_R, breaks):
+        '''
+        Draw the surfaces that collide with the fixture or leave the working
+        area in semi-transparent red.
+        '''
+        if not getattr(self.ViewObject, "ShowProblems", True):
+            return
+
+        problem_parts = list(getattr(self.Object, "ProblemParts", []))
+        problem_rapids = list(getattr(self.Object, "ProblemRapids", []))
+        if not problem_parts and not problem_rapids:
+            return
+
+        try:
+            parts = WireRoute.getRouteSurfaceParts(route)
+        except Exception:
+            return
+
+        group = coin.SoGroup()
+        pick_style = coin.SoPickStyle()
+        pick_style.style.setValue(coin.SoPickStyle.UNPICKABLE)
+        group.addChild(pick_style)
+
+        for index in problem_parts:
+            if index < 0 or index >= len(parts):
+                continue
+            try:
+                surface = WireRoute.buildRouteSurface(points_L, points_R, parts[index])
+            except Exception:
+                continue
+            if surface is None or surface.isNull():
+                continue
+            group.addChild(FoamCutViewProviders.drawShape(
+                surface, PROBLEM_COLOR, PROBLEM_TRANSPARENCY, PROBLEM_COLOR))
+
+        for break_index in problem_rapids:
+            next_index = break_index + 1
+            if break_index < 0 or next_index >= len(points_L) or next_index >= len(points_R):
+                continue
+            try:
+                start_line = Part.makeLine(points_L[break_index], points_R[break_index])
+                end_line = Part.makeLine(points_L[next_index], points_R[next_index])
+                surface = Part.makeRuledSurface(start_line, end_line)
+            except Exception:
+                continue
+            group.addChild(FoamCutViewProviders.drawShape(
+                surface, PROBLEM_COLOR, PROBLEM_TRANSPARENCY, PROBLEM_COLOR))
+
+        self.node.addChild(group)
 
     def drawModelWire(self):
         '''
@@ -236,7 +303,7 @@ class WireRouteVP(FoamCutViewProviders.FoamCutBaseViewProvider):
         return group
 
     def onChanged(self, obj, prop):
-        if prop in ("ShowWirePath", "Visibility") and hasattr(self, "node"):
+        if prop in ("ShowWirePath", "ShowProblems", "Visibility") and hasattr(self, "node"):
             self.drawRoute()
 
     def drawRouteLine(self, points, color = None):
@@ -258,6 +325,8 @@ class WireRouteVP(FoamCutViewProviders.FoamCutBaseViewProvider):
         return sep
 
     def getIcon(self):
+        if getattr(self.Object, "Collisions", None):
+            return getIconPath("route-warning.svg")
         return getIconPath("route.svg")
 
     def getDisplayModes(self, obj):
@@ -279,6 +348,13 @@ class WireRouteVP(FoamCutViewProviders.FoamCutBaseViewProvider):
         return True
 
     def updateData(self, obj, prop):
+        if prop == "Collisions":
+            # - getIcon() reads Collisions; ask the tree to refresh the icon.
+            try:
+                self.ViewObject.signalChangeIcon()
+            except Exception:
+                pass
+
         if prop == "Redraw":#prop == "Offset_L" or prop == "Offset_R" or prop == "Pauses" or prop == "PausesDurations":
             self.drawRoute()
 
@@ -313,6 +389,19 @@ class MakeRoute():
             WireRouteVP(route.ViewObject)
 
             doc.recompute()
+
+            try:
+                route.ViewObject.signalChangeIcon()
+            except Exception:
+                pass
+
+            if getattr(route, "Collisions", None):
+                message = "The route was created but has problems:\n\n" + "\n".join(
+                    "- " + problem for problem in route.Collisions)
+                App.Console.PrintWarning("{}: {}\n".format(route.Label, message))
+                if App.GuiUp:
+                    QtGui.QMessageBox.warning(None, "Route created with problems", message)
+
             Gui.Selection.clearSelection()
             Gui.Selection.addSelection(doc.Name, route.Name)
 

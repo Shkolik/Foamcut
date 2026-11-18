@@ -8,6 +8,7 @@ import FreeCAD
 App=FreeCAD
 import Part
 import FoamCutBase
+import Fixture
 from utilities import *
 from MachinePlane import WorkingPlane
 
@@ -194,6 +195,313 @@ def getRouteBreaks(route):
     return breaks
 
 
+def getRouteSurfaceParts(route):
+    '''
+    Split a route into the primitives the route builder uses.
+    Path/Projection are smooth curves, Move/Join are lines, Enter/Exit split into
+    plunge and lead lines. This keeps the collision surface topology-aware
+    instead of smoothing every object into one curve. Each part carries the table
+    angle of its object; rotations only happen between segments, so the angle is
+    constant inside one part.
+    @param route - Route object with points already stored
+    @returns list of tuples (object, first_point, last_point, kind, angle);
+             kind is "spline" or "line"
+    '''
+    blocks = getRoutePointLayout(route)
+    breaks = set(getRouteBreaks(route))
+    points_count = len(route.Offset_L)
+    objects = list(route.Objects)
+    parts = []
+
+    angle = 0.0
+    block_index = 0
+
+    for object_index in route.Data:
+        data_object = objects[object_index]
+        if data_object.Type == "Rotation":
+            angle += float(getattr(data_object, "Angle", 0.0))
+            continue
+
+        if block_index >= len(blocks):
+            raise Exception("ERROR: Route layout has more data entries than point blocks.")
+
+        (object, start, count) = blocks[block_index]
+        block_index += 1
+
+        if object is None or count <= 0:
+            continue
+
+        last = start + count - 1
+        if last >= points_count:
+            continue
+
+        is_last_in_segment = last in breaks or block_index == len(blocks)
+        end = last if is_last_in_segment else last + 1
+        if end >= points_count:
+            end = last
+
+        if end < start:
+            continue
+
+        def addPart(first, last, kind):
+            parts.append((object, first, last, kind, angle))
+
+        if end == start:
+            # - A single wire position still has one line between the planes.
+            addPart(start, end, "line")
+            continue
+
+        object_type = getattr(object, "Type", "")
+
+        if object_type in ("Path", "Projection"):
+            addPart(start, end, "spline")
+        elif object_type in ("Move", "Join"):
+            addPart(start, end, "line")
+        elif object_type == "Enter":
+            addPart(start, start + 1, "line")
+            if end > start + 1:
+                addPart(start + 1, end, "line")
+        elif object_type == "Exit":
+            if end > start + 1:
+                addPart(start, end - 1, "line")
+            addPart(end - 1, end, "line")
+        else:
+            addPart(start, end, "spline")
+
+    if block_index != len(blocks):
+        raise Exception("ERROR: Route layout does not match its point blocks.")
+
+    return parts
+
+
+def buildRouteSurface(points_L, points_R, part):
+    '''
+    Build one ruled surface for a route surface part.
+    @param points_L - flattened left route points
+    @param points_R - flattened right route points
+    @param part - tuple from getRouteSurfaceParts()
+    @returns Part shape or None when the part is degenerate
+    '''
+    if part is None or len(part) < 4:
+        return None
+
+    (object, first, last, kind) = part[:4]
+
+    if first < 0 or last < first or last >= len(points_L) or last >= len(points_R):
+        return None
+
+    if last == first:
+        if (points_R[first] - points_L[first]).Length <= 1e-9:
+            return None
+        return Part.makeLine(points_L[first], points_R[first])
+
+    left_points = list(points_L[first:last + 1])
+    right_points = list(points_R[first:last + 1])
+
+    # - Repeated points (a shared endpoint can appear twice) break the OCC
+    #   interpolation/ruled-surface construction. Collapse runs of coincident
+    #   points on each side independently.
+    left_points = _dedupePoints(left_points)
+    right_points = _dedupePoints(right_points)
+
+    if len(left_points) < 2 or len(right_points) < 2:
+        if len(left_points) == 1 and len(right_points) == 1:
+            if (right_points[0] - left_points[0]).Length <= 1e-9:
+                return None
+            return Part.makeLine(left_points[0], right_points[0])
+        return None
+
+    try:
+        if kind == "spline":
+            left_edge = _makeSplineEdge(left_points)
+            right_edge = _makeSplineEdge(right_points)
+        else:
+            if len(left_points) == 2 and len(right_points) == 2:
+                left_edge = Part.makeLine(left_points[0], left_points[1])
+                right_edge = Part.makeLine(right_points[0], right_points[1])
+            else:
+                left_edge = Part.makePolygon(left_points)
+                right_edge = Part.makePolygon(right_points)
+
+        return Part.makeRuledSurface(left_edge, right_edge)
+    except Exception:
+        return None
+
+
+def _makeSplineEdge(points):
+    '''Build the B-spline edge used for a smooth route part.'''
+    curve = Part.BSplineCurve()
+    try:
+        curve.approximate(Points = points, Continuity = "C0")
+    except Exception:
+        curve.interpolate(Points = points)
+    return curve.toShape()
+
+
+
+def _dedupePoints(points, tolerance = 1e-9):
+    '''Remove consecutive coincident points.'''
+    result = []
+    for point in points:
+        if not result or (point - result[-1]).Length > tolerance:
+            result.append(point)
+    return result
+
+
+
+def getRouteCollisions(job, points_L, points_R, breaks, parts, tolerance = 1e-6):
+    '''
+    Collect route geometry problems and the surface indexes to highlight.
+    Checks working area, wire stretch, cut surfaces against the Job fixture and
+    rapid moves against the Job fixture.
+    @param job - Job object
+    @param points_L - flattened left route points
+    @param points_R - flattened right route points
+    @param breaks - route segment break indexes
+    @param parts - result of getRouteSurfaceParts(); each part carries its angle
+    @returns tuple (messages, problem_part_indexes, problem_rapid_indexes)
+    '''
+    messages = []
+    problem_parts = []
+    problem_rapids = []
+
+    if job is None or not points_L or not points_R:
+        return (messages, problem_parts, problem_rapids)
+
+    planes = getWorkingPlanes(job, job.Document)
+    if planes is None or len(planes) != 2:
+        return (messages, problem_parts, problem_rapids)
+
+    (wpl, wpr) = planes
+
+    working_area_issues = getWorkingAreaIssues(points_L, points_R, wpl, wpr)
+    messages.extend(working_area_issues)
+
+    for index, part in enumerate(parts):
+        (_, first, last, _, _) = part
+        if getWorkingAreaIssues(points_L[first:last + 1], points_R[first:last + 1], wpl, wpr):
+            if index not in problem_parts:
+                problem_parts.append(index)
+
+    if job.WireStretchVerification and float(job.WireStretchLength) > 0.0:
+        limit = float(job.WireStretchLength)
+        wire_length = float(job.FieldWidth)
+        for index, (left, right) in enumerate(zip(points_L, points_R)):
+            stretch = left.distanceToPoint(right) - wire_length
+            if stretch > limit:
+                messages.append(
+                    "wire stretch {:.2f} mm exceeds the allowed {:.2f} mm near route point {}".format(
+                        stretch, limit, index + 1))
+                break
+
+    # - An out-of-bounds route is already invalid; do not spend time on fixture
+    #   collision testing. The user sees the boundary problem and red surfaces.
+    if working_area_issues:
+        return (messages, problem_parts, problem_rapids)
+
+    fixture = Fixture.getJobFixture(job)
+    if fixture is None:
+        return (messages, problem_parts, problem_rapids)
+
+    shape_cache = {}
+
+    def fixtureShape(angle):
+        key = round(float(angle), 6) if getattr(fixture, "IsRotary", False) else 0.0
+        if key not in shape_cache:
+            shape_cache[key] = Fixture.getCollisionShape(fixture, key)
+        return shape_cache[key]
+
+    def partAngleAt(index):
+        for part in parts:
+            if part[1] <= index <= part[2]:
+                return part[4]
+        for part in parts:
+            if part[1] >= index:
+                return part[4]
+        return parts[-1][4] if parts else 0.0
+
+    try:
+        cut_hit = False
+
+        for index, part in enumerate(parts):
+            (object, first, last, kind, part_angle) = part
+            surface = buildRouteSurface(points_L, points_R, part)
+            if surface is None or surface.isNull():
+                if last > first:
+                    messages.append(
+                        "cannot build route surface at {} '{}' (route points {}-{})".format(
+                            getattr(object, "Type", "?"), getattr(object, "Label", "?"),
+                            first + 1, last + 1))
+                continue
+
+            try:
+                shape = fixtureShape(part_angle)
+            except Exception as error:
+                messages.append("cannot check fixture '{}': {}".format(fixture.Label, error))
+                break
+
+            if not surface.BoundBox.intersect(shape.BoundBox):
+                continue
+
+            try:
+                distance, _, _ = shape.distToShape(surface)
+            except Exception as error:
+                messages.append(
+                    "cannot check {} '{}' against fixture '{}': {}".format(
+                        getattr(object, "Type", "route part"), getattr(object, "Label", "?"),
+                        fixture.Label, error))
+                continue
+
+            if distance <= tolerance:
+                messages.append(
+                    "wire intersects fixture '{}' at {} '{}' (route points {}-{})".format(
+                        fixture.Label, getattr(object, "Type", "?"), getattr(object, "Label", "?"),
+                        first + 1, last + 1))
+                if index not in problem_parts:
+                    problem_parts.append(index)
+                cut_hit = True
+                break
+
+        if not cut_hit:
+            for break_index in breaks:
+                next_index = break_index + 1
+                if break_index < 0 or next_index >= len(points_L) or next_index >= len(points_R):
+                    continue
+
+                if (points_R[break_index] - points_L[break_index]).Length <= 1e-9:
+                    continue
+                if (points_R[next_index] - points_L[next_index]).Length <= 1e-9:
+                    continue
+
+                try:
+                    start_line = Part.makeLine(points_L[break_index], points_R[break_index])
+                    end_line = Part.makeLine(points_L[next_index], points_R[next_index])
+                    ruled = Part.makeRuledSurface(start_line, end_line)
+                    shape = fixtureShape(partAngleAt(next_index))
+                except Exception:
+                    continue
+
+                if not ruled.BoundBox.intersect(shape.BoundBox):
+                    continue
+
+                try:
+                    distance, _, _ = shape.distToShape(ruled)
+                except Exception:
+                    continue
+
+                if distance <= tolerance:
+                    messages.append(
+                        "wire intersects fixture '{}' during rapid move after route point {}".format(
+                            fixture.Label, break_index + 1))
+                    problem_rapids.append(break_index)
+                    break
+
+    except Exception as error:
+        messages.append("cannot check fixture '{}': {}".format(fixture.Label, error))
+
+    return (messages, problem_parts, problem_rapids)
+
+
 def getWirePointsAtModel(route):
     '''
     Return the route wire points projected onto the artificial planes near the model.
@@ -318,6 +626,12 @@ class WireRoute(FoamCutBase.FoamCutBaseObject):
 
         obj.addProperty("App::PropertyInteger",     "Redraw",           "", "", 5).Redraw = 0 # property to tgger view provider to update 
 
+        obj.addProperty("App::PropertyStringList",  "Collisions",       "Information", "Problems found during the last route build")
+        obj.addProperty("App::PropertyIntegerList", "ProblemParts",    "Information", "Surface parts to highlight (collision or out of bounds)")
+        obj.addProperty("App::PropertyIntegerList", "ProblemRapids",   "Information", "Rapid moves to highlight")
+        for problem_property in ("Collisions", "ProblemParts", "ProblemRapids"):
+            obj.setEditorMode(problem_property, 1)
+
         obj.addProperty("App::PropertyLinkList",    "Objects",          "Task",   "Source data").Objects = objects
         obj.addProperty("App::PropertyIntegerList", "Data",             "Task",   "Data")
         obj.addProperty("App::PropertyBoolList",    "DataDirection",    "Task",   "Data Direction")
@@ -421,6 +735,24 @@ class WireRoute(FoamCutBase.FoamCutBaseObject):
                 obj.addProperty("App::PropertyFloatList",   "SegmentRightPlaneX", "", "", 5) 
             App.Console.PrintMessage("{} - Migrating from 0.2.1 to 0.2.2 - adding SegmentLeftPlaneX and SegmentRightPlaneX properties.\n".format(obj.Label))
             touched = True
+
+        if not hasattr(obj, "Collisions"):
+            obj.addProperty("App::PropertyStringList",  "Collisions",       "Information", "Problems found during the last route build")
+            App.Console.PrintMessage("{} - Migrating: adding Collisions property.\n".format(obj.Label))
+            touched = True
+        if not hasattr(obj, "ProblemParts"):
+            obj.addProperty("App::PropertyIntegerList", "ProblemParts",    "Information", "Surface parts to highlight (collision or out of bounds)")
+            App.Console.PrintMessage("{} - Migrating: adding ProblemParts property.\n".format(obj.Label))
+            touched = True
+        if not hasattr(obj, "ProblemRapids"):
+            obj.addProperty("App::PropertyIntegerList", "ProblemRapids",   "Information", "Rapid moves to highlight")
+            App.Console.PrintMessage("{} - Migrating: adding ProblemRapids property.\n".format(obj.Label))
+            touched = True
+
+        # - The result properties are written only by the route recompute.
+        for problem_property in ("Collisions", "ProblemParts", "ProblemRapids"):
+            if hasattr(obj, problem_property):
+                obj.setEditorMode(problem_property, 1)
             
         if touched:
             obj.recompute()
@@ -847,14 +1179,37 @@ class WireRoute(FoamCutBase.FoamCutBaseObject):
 
         feed_overrides = [edgeOverrides.get(i, 1.0) for i in range(len(route_data))]
 
-        validateWorkingArea(resultPoints_L, resultPoints_R, wpl, wpr)
-
         obj.Offset_L = resultPoints_L
         obj.Offset_R = resultPoints_R
         obj.Pauses = pauses
         obj.PausesDurations = pausesDuration
         obj.RouteBreaks = breaks
         obj.FeedOverrides = feed_overrides
+
+        previous_collisions = list(getattr(obj, "Collisions", []))
+        previous_parts = list(getattr(obj, "ProblemParts", []))
+        previous_rapids = list(getattr(obj, "ProblemRapids", []))
+
+        # - Surface parts are structural: a stale layout must still fail the
+        #   route instead of being reported as a collision.
+        parts = getRouteSurfaceParts(obj)
+
+        try:
+            (problems, problem_parts, problem_rapids) = getRouteCollisions(
+                job, resultPoints_L, resultPoints_R, breaks, parts)
+        except Exception as error:
+            problems = ["route validation failed: {}".format(error)]
+            problem_parts = []
+            problem_rapids = []
+
+        obj.Collisions = problems
+        obj.ProblemParts = problem_parts
+        obj.ProblemRapids = problem_rapids
+
+        if (problems != previous_collisions or problem_parts != previous_parts
+                or problem_rapids != previous_rapids):
+            for problem in problems:
+                App.Console.PrintWarning("{}: {}\n".format(obj.Label, problem))
 
         obj.Redraw += 1 #change of this property will trigger VP to redraw
 

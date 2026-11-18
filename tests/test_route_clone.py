@@ -186,10 +186,11 @@ class TestRouteCloneObject(unittest.TestCase):
         self.assertAlmostEqual(points_L[0].y, self.route.Offset_L[0].y + 12.5)
         self.assertAlmostEqual(points_L[0].z, self.route.Offset_L[0].z + 3.0)
 
-    def test_position_is_validated_against_working_area(self):
-        with self.assertRaises(Exception):
-            WireRouteClone.setRoutePosition(self.clone, App.Vector(0.0, 1e6, 0.0))
-        self.assertEqual(tuple(self.clone.Position), (0.0, 0.0, 0.0))
+    def test_position_outside_working_area_is_marked(self):
+        WireRouteClone.setRoutePosition(self.clone, App.Vector(0.0, 1e6, 0.0))
+        self.assertEqual(tuple(self.clone.Position), (0.0, 1e6, 0.0))
+        self.assertTrue(self.clone.Collisions)
+        self.assertTrue(self.clone.ProblemParts)
 
     def test_clone_of_clone_is_refused(self):
         second = self.doc.addObject("App::FeaturePython", "RouteClone2")

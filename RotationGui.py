@@ -15,11 +15,17 @@ import utilities
 import FoamCutViewProviders
 from TaskPanelBase import BaseTaskPanel
 import Rotate
+import Fixture
 
 # - Same look as the Job foam block
 FOAM_BLOCK_FACE_COLOR = (1.0, 0.45, 0.65)
 FOAM_BLOCK_EDGE_COLOR = (0.9, 0.2, 0.4)
 FOAM_BLOCK_TRANSPARENCY = 0.8
+
+# - Fallback fixture style when the fixture has no view object yet.
+FIXTURE_FACE_COLOR = (0.55, 0.55, 0.62)
+FIXTURE_EDGE_COLOR = (0.28, 0.28, 0.34)
+FIXTURE_TRANSPARENCY = 0.75
 
 
 class RotationTaskPanel(BaseTaskPanel):
@@ -80,6 +86,11 @@ class RotationVP(FoamCutViewProviders.FoamCutBaseViewProvider):
                             "Show the foam block rotated with the part").ShowFoamBlock = \
                 utilities.getParameterBool("RotationShowFoamBlock", True)
 
+        if not hasattr(obj, "ShowFixture"):
+            obj.addProperty("App::PropertyBool", "ShowFixture", "Task",
+                            "Show the rotary fixture rotated with the part").ShowFixture = \
+                utilities.getParameterBool("RotationShowFixture", True)
+
         self.node = coin.SoSeparator()
         obj.RootNode.addChild(self.node)
 
@@ -88,8 +99,7 @@ class RotationVP(FoamCutViewProviders.FoamCutBaseViewProvider):
 
     def drawBlock(self):
         '''
-        Draw the Job foam block rotated around the machine rotation axis, so the
-        stock position on the rotating table can be checked before cutting.
+        Draw the rotated Job overlays: foam block and rotary fixture.
         '''
         if not hasattr(self, "node"):
             return
@@ -97,9 +107,19 @@ class RotationVP(FoamCutViewProviders.FoamCutBaseViewProvider):
         while self.node.getNumChildren() > 0:
             self.node.removeChild(0)
 
-        if not getattr(self.ViewObject, "Visibility", True) or not getattr(self.ViewObject, "ShowFoamBlock", True):
+        if not getattr(self.ViewObject, "Visibility", True):
             return
 
+        if getattr(self.ViewObject, "ShowFoamBlock", True):
+            self.drawFoamBlock()
+        if getattr(self.ViewObject, "ShowFixture", True):
+            self.drawFixture()
+
+    def drawFoamBlock(self):
+        '''
+        Draw the Job foam block rotated around the machine rotation axis, so the
+        stock position on the rotating table can be checked before cutting.
+        '''
         try:
             proxy = getattr(self.Object, "Proxy", None)
             if proxy is None or not hasattr(proxy, "getRotatedBlockCorners"):
@@ -129,6 +149,61 @@ class RotationVP(FoamCutViewProviders.FoamCutBaseViewProvider):
         self.node.addChild(FoamCutViewProviders.drawBoxCorners(
             corners, FOAM_BLOCK_FACE_COLOR, FOAM_BLOCK_TRANSPARENCY, FOAM_BLOCK_EDGE_COLOR))
 
+    def drawFixture(self):
+        '''
+        Draw the Job fixture as a transparent ghost rotated with the part.
+        Only a rotary fixture is shown.
+        '''
+        try:
+            job = utilities.getJob(self.Object)
+            fixture = Fixture.getJobFixture(job)
+            if fixture is None or not getattr(fixture, "IsRotary", False):
+                return
+
+            proxy = getattr(self.Object, "Proxy", None)
+            if proxy is None or not hasattr(proxy, "getCumulativeAngle"):
+                return
+
+            angle = proxy.getCumulativeAngle(self.Object)
+            shape = Fixture.getCollisionShape(fixture, angle, float(self.Object.OriginRotationX))
+        except Exception as error:
+            App.Console.PrintWarning("{}: cannot draw the rotary fixture: {}\n".format(self.Object.Label, error))
+            return
+
+        face_color, edge_color, transparency = self.getFixtureStyle(fixture)
+
+        placement = getattr(self.Object, "Placement", None)
+        inverse = placement.inverse() if placement is not None else None
+
+        pick_style = coin.SoPickStyle()
+        pick_style.style.setValue(coin.SoPickStyle.UNPICKABLE)
+        self.node.addChild(pick_style)
+        self.node.addChild(FoamCutViewProviders.drawShape(
+            shape, face_color, transparency, edge_color, inverse))
+
+    def getFixtureStyle(self, fixture):
+        '''Use the fixture view colors, with a safe fallback.'''
+        view_object = getattr(fixture, "ViewObject", None)
+        face_color = FIXTURE_FACE_COLOR
+        edge_color = FIXTURE_EDGE_COLOR
+        transparency = FIXTURE_TRANSPARENCY
+
+        if view_object is not None:
+            try:
+                face_color = tuple(view_object.ShapeColor)[:3]
+            except Exception:
+                pass
+            try:
+                edge_color = tuple(view_object.LineColor)[:3]
+            except Exception:
+                pass
+            try:
+                transparency = float(view_object.Transparency) / 100.0
+            except Exception:
+                pass
+
+        return (face_color, edge_color, transparency)
+
     def hideSource(self):
         try:
             if self.Object.Source is not None and self.Object.Source.ViewObject is not None:
@@ -144,7 +219,7 @@ class RotationVP(FoamCutViewProviders.FoamCutBaseViewProvider):
             self.drawBlock()
 
     def onChanged(self, obj, prop):
-        if prop in ("ShowFoamBlock", "Visibility"):
+        if prop in ("ShowFoamBlock", "ShowFixture", "Visibility"):
             self.drawBlock()
 
     def getIcon(self):
@@ -154,11 +229,14 @@ class RotationVP(FoamCutViewProviders.FoamCutBaseViewProvider):
         return openRotationPanel(self.Object)
 
     def claimChildren(self):
-        return [self.Object.Source]
+        source = getattr(self.Object, "Source", None)
+        return [source] if source is not None else []
 
     def onDelete(self, obj, subelements):
         try:
-            self.Object.Source.ViewObject.Visibility = True
+            source = getattr(self.Object, "Source", None)
+            if source is not None and source.ViewObject is not None:
+                source.ViewObject.Visibility = True
         except Exception as err:
             App.Console.PrintError("Error in onDelete: {0} \n".format(err))
         return True
@@ -238,7 +316,8 @@ class AddRotation():
 
         if (hasattr(obj, "Type") and
             (obj.Type == "Path" or obj.Type == "Enter"  or obj.Type == "Job" or obj.Type == "Helper" or obj.Type == "Config"
-            or obj.Type == "Exit" or obj.Type == "Move" or obj.Type == "Join" or obj.Type == "Route" or obj.Type == "Projection")):
+            or obj.Type == "Exit" or obj.Type == "Move" or obj.Type == "Join" or obj.Type == "Route" or obj.Type == "Projection"
+            or obj.Type == "Fixture")):
             return False
 
         return True

@@ -126,6 +126,16 @@ The rotation can also show the foam block rotated with the part, the way the sto
 
 ![Rotation example](Examples/Rotation.png)
 
+### ![fixtureIcon](./Resources/icons/fixture.svg) Add as fixture
+
+Uses the selected placed body as the single fixture of the active Job. The source is hidden and a semi-transparent, unpickable copy is shown in machine coordinates. A Job can have only one fixture.
+
+Enable *Rotary table fixture* to make it follow the rotary table: every Rotation shows the fixture as a rotated ghost next to the foam block. Turn the ghost on or off with the `ShowFixture` view option. A fixture is never used as a Rotation source.
+
+Route creation checks the wire against the fixture, both on the cut surfaces and during rapid moves between segments. It also checks the working plane boundaries and wire stretch. If the route is already outside the working area, the fixture check is skipped because the route cannot run anyway. Problems do not block the route: they are listed in the route's `Collisions` property, written to the report view, shown with a warning icon, painted as semi-transparent red surfaces in the 3D view, and reported in a dialog when the route is created.
+
+The fixture is not linked to routes or rotations, so after moving/deleting its source, touch and recompute the route to refresh the check.
+
 ### ![routeIcon](./Resources/icons/route.svg) Route
 
 Creates a cutting route from selected paths and rotations. Objects should be selected in the right order before executing the command.
@@ -140,6 +150,10 @@ Kerf direction can be specified for each movement object (Path, Projection, Move
 ![Route example](Examples/Route.png)
 
 The route itself is drawn on the working planes as a red line. Enable *Show Wire Path* in the Route view properties to also draw the wire position next to the model as a blue line, so you can check whether the wire passes inside or outside the part before cutting a test piece. It is a display option only and does not change the G-code.
+
+If the Job has a fixture, the route checks the wire against it on every cut surface and during rapid travel between segments. Problems with the fixture, working plane boundaries or wire stretch do not abort the route. They are listed in the route's `Collisions` property, written to the report view and drawn as semi-transparent red surfaces (`ShowProblems` view option). A dialog lists them when the route is created. Structural problems, such as a wrong object order or disconnected objects, still abort route creation.
+
+`Collisions`, `ProblemParts` and `ProblemRapids` are read-only in the property editor; the recompute writes them.
 
 ![Route visual example](Examples/RouteVisual.png)
 
@@ -287,6 +301,7 @@ Every tool is a thin wrapper around a Python object factory, so the whole workfl
 | Enter | `WireEnter` | `createEnter(job, entry)` |
 | Exit | `WireExit` | `createExit(job, exit)` |
 | Rotation | `Rotate` | `createRotation(job, source)` |
+| Fixture | `Fixture` | `createFixture(job, source)` |
 | Route | `WireRoute` | `createRoute(job, objects)` |
 | Duplicate route | `WireRouteClone` | `createRouteClone(job, source_route)` |
 
@@ -400,7 +415,7 @@ if len(edges) == 2:
 
 ### Duplicate a route
 
-`createRouteClone` follows the source route, and `setRoutePosition` validates the placement against the working area before it is applied:
+`createRouteClone` follows the source route, and `setRoutePosition` applies a placement and recomputes the clone. The clone uses the same collision rules as an original route:
 
 ```python
 import FreeCAD as App
@@ -422,7 +437,7 @@ for row in range(1, 3):
     WireRouteClone.setRoutePosition(clone, App.Vector(0, row * 100, 0))
 ```
 
-The mirror modes are `"None"`, `"YZ"`, `"XY"` and `"YZ+XY"`. Only original routes can be cloned (a clone of a clone is rejected), the source must belong to the same Job, and `setRoutePosition` raises instead of moving a route out of the working area, leaving the previous position untouched.
+The mirror modes are `"None"`, `"YZ"`, `"XY"` and `"YZ+XY"`. Only original routes can be cloned (a clone of a clone is rejected), and the source must belong to the same Job. `setRoutePosition` accepts out-of-area positions and reports problems through `clone.Collisions`/`ProblemParts`/`ProblemRapids`; nothing raises for a geometry problem.
 
 ### Change settings and inspect the result
 
@@ -473,7 +488,7 @@ route = WireRoute.createRoute(job, [enter_1, path_1, exit_1,
 
 Movement factories (`createPath`, `createEnter`, `createJoin`, ...) build their geometry immediately. When that fails the factory deletes the half-built object and re-raises, so a `try/except` in the calling script catches the error.
 
-A route is built during the document recompute, so its own validation is reported by FreeCAD instead: an invalid order or a point outside the working area ("horizontal/vertical travel exceed machine boundary ... Adjust model position") shows up in the report view prefixed with the route label, and the route keeps its previous points (a new route has none). Check `if not route.Offset_L:` after the recompute, fix the cause, then `route.touch()` and recompute again. The same rule covers Enter/Exit objects whose parent movement object was deleted.
+A route is built during the document recompute, so its own validation is reported by FreeCAD instead. Structural errors (wrong object order, disconnected objects, stale point layout) still abort the build and keep the previous route points. Geometry problems - a fixture collision, a point outside the working area ("horizontal/vertical travel exceed machine boundary ... Adjust model position") or excessive wire stretch - do **not** abort the route. They are collected in `route.Collisions`, written to the report view prefixed with the route label, and highlighted by semi-transparent red surfaces and a warning icon. A new route also shows a warning dialog. Check `route.Collisions` after the recompute, fix the cause, then `route.touch()` and recompute again. The same rule covers Enter/Exit objects whose parent movement object was deleted.
 
 Only two things really need the GUI: the task panels (`MachineGui.showJobPanel(job)`, `MovementGui.showMovementPanel(obj)`, `RouteGui.showRoutePanel(route)`, `RotationGui.showRotationPanel(rotation)`) and the G-code save dialog used by `Postprocess.makeGCODE`. Everything else is plain document data.
 
@@ -496,6 +511,7 @@ Only two things really need the GUI: the task panels (`MachineGui.showJobPanel(j
  - ~~Toggle projection lines~~ DONE
  - ~~Add package.xml~~ DONE
  - Automatically place model inside machine and create foam block around it. Right now it's recommended to create a parametric copy of your model (like Draft.Clone) after placing model where you want, to reset model placement.
+ - Fixture template library (save/load reusable fixtures). The current model allows one fixture per Job and does not automatically revalidate routes when a fixture changes; touch/recompute the route after editing the fixture.
  - Add video tutorial
  - Add examples
  - and many more I forgot for sure ;) 

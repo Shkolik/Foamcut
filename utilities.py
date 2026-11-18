@@ -20,7 +20,7 @@ END         = -1          # - Segment end point index
 LEFT = -1
 RIGHT = 1
 
-FC_TYPES = ["Path", "Projection", "Rotation", "Enter", "Exit", "Move", "Join", "Route", "RouteClone", "Job", "Helper"]
+FC_TYPES = ["Path", "Projection", "Rotation", "Enter", "Exit", "Move", "Join", "Route", "RouteClone", "Job", "Helper", "Fixture"]
 FC_TYPES_TO_ROUTE = ["Path", "Projection", "Rotation", "Enter", "Exit", "Move", "Join"]
 
 FC_KERF_DIRECTIONS = ["Normal", "None", "Reversed"]
@@ -761,20 +761,21 @@ def getPreferredValue(quantity):
         factor = 1.0
     return float(quantity) / factor, unit, factor
 
-def validateWorkingArea(points_L, points_R, wpl, wpr, tolerance=1e-7):
+def getWorkingAreaIssues(points_L, points_R, wpl, wpr, tolerance=1e-7):
     '''
-    Validate that route points stay inside the working plane boundaries.
+    Collect working plane boundary violations of route points.
     Checks Y (horizontal travel) and Z (vertical travel) extents of each
     point list against its working plane rectangle. X is fixed at the plane
-    position by construction and is not checked. Raises an Exception on the
-    first violation with a machine-term message. FreeCAD prefixes the object
-    label when reporting the failure, so the message itself carries no label.
+    position by construction and is not checked.
     @param points_L - left route point list (Offset_L)
     @param points_R - right route point list (Offset_R)
     @param wpl - left working plane object (Position, Length, Width)
     @param wpr - right working plane object (Position, Length, Width)
     @param tolerance - float noise absorption (not an intentional allowance)
+    @returns list of machine-term messages, empty when every point is inside
     '''
+    issues = []
+
     for points, plane, side in ((points_L, wpl, "left"), (points_R, wpr, "right")):
         if not points:
             continue
@@ -788,9 +789,28 @@ def validateWorkingArea(points_L, points_R, wpl, wpr, tolerance=1e-7):
         ys = [p.y for p in points]
         zs = [p.z for p in points]
         if min(ys) < p_y - tolerance or max(ys) > p_y + p_len + tolerance:
-            raise Exception(f"horizontal travel exceed machine boundary on a {side} plane. Adjust model position.")
+            issues.append(
+                f"horizontal travel exceed machine boundary on a {side} plane. Adjust model position.")
         if min(zs) < p_z - tolerance or max(zs) > p_z + p_wid + tolerance:
-            raise Exception(f"vertical travel exceed machine boundary on a {side} plane. Adjust model position.")
+            issues.append(
+                f"vertical travel exceed machine boundary on a {side} plane. Adjust model position.")
+
+    return issues
+
+
+def validateWorkingArea(points_L, points_R, wpl, wpr, tolerance=1e-7):
+    '''
+    Validate that route points stay inside the working plane boundaries.
+    Kept as a raising wrapper for callers that must reject a position.
+    @param points_L - left route point list (Offset_L)
+    @param points_R - right route point list (Offset_R)
+    @param wpl - left working plane object (Position, Length, Width)
+    @param wpr - right working plane object (Position, Length, Width)
+    @param tolerance - float noise absorption (not an intentional allowance)
+    '''
+    issues = getWorkingAreaIssues(points_L, points_R, wpl, wpr, tolerance)
+    if issues:
+        raise Exception(issues[0])
 
 def makePathByPointSets(first, second, planes, projection = False):
     '''

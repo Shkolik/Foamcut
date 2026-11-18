@@ -3,6 +3,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- Fixture support. A placed body can be used as the single fixture of a Job (`Add as fixture`), shown as a semi-transparent unpickable copy. A rotary fixture follows the table and is drawn as a ghost by Rotation objects (`ShowFixture` view option).
+- Route collision checking against the fixture on cut surfaces and rapid moves, using topology-aware primitives (splines for Path/Projection, lines for Move/Join and Enter/Exit leads/plunges). Working-area and wire-stretch problems are collected too.
+- Route and route-clone `Collisions`, `ProblemParts` and `ProblemRapids` properties; semi-transparent red problem surfaces (`ShowProblems`), warning icon and creation dialog. Geometry problems no longer abort the route; structural errors still do.
+- Scripting factory `Fixture.createFixture(job, source)`.
+
+### Changed
+
+- `WireRouteClone.setRoutePosition` no longer raises for a position outside the working area; the clone is marked with collisions like an original route.
+
 ## [0.2.2] - 2026-11-29
 
 ### Added

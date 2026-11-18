@@ -33,6 +33,7 @@ class FoamcutWB (Workbench):
         import JoinGui
         import Rotate
         import RotationGui
+        import FixtureGui
         import WireRoute
         import RouteGui
         import RouteCloneGui
@@ -53,13 +54,14 @@ class FoamcutWB (Workbench):
         self.examples = [] # A list of command names to create example project
         self.list = [
             "InitMachine", 
+            "Fixture",
             "MakePath",
             "MakeProjection", 
             "MakeEnter", 
             "MakeExit", 
             "MakeMove", 
             "Join", 
-            "Rotate", 
+            "Rotate",             
             "Route", 
             "DuplicateRoute",
             "MakeGcode",

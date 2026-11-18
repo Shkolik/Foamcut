@@ -42,6 +42,8 @@ class WireRouteCloneVP(RouteGui.WireRouteVP):
                 pauses.append([points_R[idx], float(duration)])
             self.node.addChild(self.drawPauses(pauses))
 
+        self.drawProblemSurfaces(source, points_L, points_R, breaks)
+
     def sourceBreaks(self, source):
         '''Break indexes from the source layout; fall back to its stored values.'''
         try:
@@ -50,6 +52,8 @@ class WireRouteCloneVP(RouteGui.WireRouteVP):
             return list(source.RouteBreaks)
 
     def getIcon(self):
+        if getattr(self.Object, "Collisions", None):
+            return utilities.getIconPath("route-warning.svg")
         return utilities.getIconPath("route-clone.svg")
 
     def claimChildren(self):
@@ -62,6 +66,12 @@ class WireRouteCloneVP(RouteGui.WireRouteVP):
         return True
 
     def updateData(self, obj, prop):
+        if prop == "Collisions":
+            try:
+                self.ViewObject.signalChangeIcon()
+            except Exception:
+                pass
+
         if prop == "Redraw" or prop == "Position" or prop == "Mirror" or prop == "Source":
             self.drawRoute()
 
@@ -190,14 +200,28 @@ class RouteCloneTaskPanel:
         self.clone.Mirror = mirror
 
         try:
-            points_L, points_R = self.clone.Proxy.validatePosition(self.clone, position, mirror)
-            self._status.setText("")
-            self._status.setStyleSheet("")
+            (points_L, points_R, problems, problem_parts, problem_rapids) = self.clone.Proxy.validatePosition(
+                self.clone, position, mirror)
         except Exception as error:
             self._status.setText(str(error))
             self._status.setStyleSheet("color: red;")
             self.redraw()
             return False
+
+        self.clone.Collisions = problems
+        self.clone.ProblemParts = problem_parts
+        self.clone.ProblemRapids = problem_rapids
+        try:
+            self.clone.ViewObject.signalChangeIcon()
+        except Exception:
+            pass
+
+        if problems:
+            self._status.setText("\n".join(problems))
+            self._status.setStyleSheet("color: #b36b00;")
+        else:
+            self._status.setText("")
+            self._status.setStyleSheet("")
 
         all_points = points_L + points_R
         if all_points:
@@ -280,6 +304,10 @@ class DuplicateRoute():
 
             Gui.Selection.clearSelection()
             doc.recompute()
+            try:
+                clone.ViewObject.signalChangeIcon()
+            except Exception:
+                pass
             Gui.Selection.addSelection(doc.Name, clone.Name)
             showRouteClonePanel(clone, created = True)
         except Exception as error:

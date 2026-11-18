@@ -125,6 +125,11 @@ def createRotation(job, source, label = None, recompute = True):
     @param recompute (optional) - recompute the document after creation. True by default
     @returns Rotation object
     '''
+    if getattr(source, "Type", None) == "Fixture":
+        raise Exception(
+            "Fixture [{}] cannot be a Rotation source. Enable IsRotary to show it in rotations.".format(
+                source.Label))
+
     doc = job.Document
     rotation = job.newObject("Part::FeaturePython", "Rotation")
     try:

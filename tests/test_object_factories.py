@@ -18,6 +18,7 @@ FreeCADGui.addCommand = lambda *a, **k: None
 import Part
 import InitMachine
 import Rotate
+import Fixture
 import WireMove
 import WireEnter
 import WireExit
@@ -62,6 +63,7 @@ class TestScriptingFactories(unittest.TestCase):
         self.assertTrue(hasattr(WirePath, "createPath"))
         self.assertTrue(hasattr(WireProjection, "createProjection"))
         self.assertTrue(hasattr(Rotate, "createRotation"))
+        self.assertTrue(hasattr(Fixture, "createFixture"))
         self.assertTrue(hasattr(WireRoute, "createRoute"))
 
     def test_create_machine_inside_document(self):

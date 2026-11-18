@@ -67,6 +67,110 @@ def drawBox(x, y, z, sizeX, sizeY, sizeZ, face_color, transparency, edge_color):
     return drawBoxCorners(corners, face_color, transparency, edge_color)
 
 
+def _rgbColor(color, fallback):
+    '''Accept RGB or RGBA tuples and return exactly three components.'''
+    try:
+        values = tuple(color)
+    except Exception:
+        return fallback
+    if len(values) < 3:
+        return fallback
+    return values[:3]
+
+
+def drawShape(shape, face_color, transparency, edge_color, inverse_placement = None):
+    '''
+    Draw a Part shape as a transparent, unpickable overlay.
+    Used for the rotated fixture ghost and for route problem surfaces.
+    @param shape - Part shape to draw
+    @param face_color - RGB tuple
+    @param transparency - 0.0 opaque, 1.0 invisible
+    @param edge_color - RGB tuple
+    @param inverse_placement (optional) - placement applied inversely to every
+                                          point, for drawing machine coordinates
+                                          under a transformed object node
+    @returns coin group
+    '''
+    group = coin.SoSeparator()
+
+    if shape is None:
+        return group
+
+    # - FreeCAD view colors can be RGBA (ShapeColor is often a 4-tuple), while
+    #   Coin's diffuseColor/rgb setters take exactly three components.
+    face_color = _rgbColor(face_color, (0.5, 0.5, 0.5))
+    edge_color = _rgbColor(edge_color, (0.3, 0.3, 0.3))
+
+    pick_style = coin.SoPickStyle()
+    pick_style.style.setValue(coin.SoPickStyle.UNPICKABLE)
+    group.addChild(pick_style)
+
+    vertices = []
+    facets = []
+    try:
+        vertices, facets = shape.tessellate(0.5)
+    except Exception:
+        vertices, facets = [], []
+
+    if vertices and facets:
+        points = vertices
+        if inverse_placement is not None:
+            points = [inverse_placement.multVec(point) for point in vertices]
+
+        material = coin.SoMaterial()
+        material.diffuseColor.setValue(*face_color)
+        material.transparency.setValue(transparency)
+
+        draw_style = coin.SoDrawStyle()
+        draw_style.style = coin.SoDrawStyle.FILLED
+
+        coords = coin.SoCoordinate3()
+        coords.point.setValues(0, len(points), points)
+
+        coord_index = []
+        for facet in facets:
+            coord_index.extend(facet)
+            coord_index.append(-1)
+
+        faces = coin.SoIndexedFaceSet()
+        faces.coordIndex.setValues(0, len(coord_index), coord_index)
+
+        group.addChild(draw_style)
+        group.addChild(material)
+        group.addChild(coords)
+        group.addChild(faces)
+
+    # - Edges make arbitrary shapes readable and also show surface boundaries.
+    line_style = coin.SoDrawStyle()
+    line_style.style = coin.SoDrawStyle.LINES
+    line_style.lineWidth = 1
+    line_color = coin.SoBaseColor()
+    line_color.rgb.setValue(*edge_color)
+    group.addChild(line_style)
+    group.addChild(line_color)
+
+    for edge in getattr(shape, "Edges", []):
+        try:
+            points = edge.discretize(Deflection = 0.5)
+        except Exception:
+            continue
+        if points is None or len(points) < 2:
+            continue
+        if inverse_placement is not None:
+            points = [inverse_placement.multVec(point) for point in points]
+
+        edge_sep = coin.SoSeparator()
+        coords = coin.SoCoordinate3()
+        coords.point.setValues(0, len(points), points)
+        line = coin.SoLineSet()
+        line.numVertices.setValue(len(points))
+        edge_sep.addChild(coords)
+        edge_sep.addChild(line)
+        group.addChild(edge_sep)
+
+    return group
+
+
 class FoamCutBaseViewProvider:
     def __init__(self, obj):
         self.Object = obj.Object

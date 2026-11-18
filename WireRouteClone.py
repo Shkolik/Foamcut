@@ -29,20 +29,65 @@ class WireRouteClone(FoamCutBase.FoamCutBaseObject):
                         "Mirror the route: YZ mirrors horizontally, XY mirrors vertically about block mid-height. Rotation angles are reversed.").Mirror = FC_ROUTE_MIRROR_MODES
         obj.addProperty("App::PropertyInteger",      "Redraw",   "", "", 5).Redraw = 0
 
+        obj.addProperty("App::PropertyStringList",   "Collisions",     "Information", "Problems found during the last route build")
+        obj.addProperty("App::PropertyIntegerList",  "ProblemParts",   "Information", "Surface parts to highlight (collision or out of bounds)")
+        obj.addProperty("App::PropertyIntegerList",  "ProblemRapids",  "Information", "Rapid moves to highlight")
+        for problem_property in ("Collisions", "ProblemParts", "ProblemRapids"):
+            obj.setEditorMode(problem_property, 1)
+
         obj.Source = source
         obj.Position = App.Vector(0.0, 0.0, 0.0)
         obj.Mirror = "None"
 
         obj.Proxy = self
+        # - Construction must reject an invalid source; execute() itself is
+        #   non-fatal so later document edits can be reported as collisions.
+        self.getSourceRoute(obj)
         self.execute(obj)
 
+    def onDocumentRestored(self, obj):
+        touched = False
+        for prop_type, name, description in (
+            ("App::PropertyStringList",  "Collisions",    "Problems found during the last route build"),
+            ("App::PropertyIntegerList", "ProblemParts",  "Surface parts to highlight (collision or out of bounds)"),
+            ("App::PropertyIntegerList", "ProblemRapids", "Rapid moves to highlight"),
+        ):
+            if not hasattr(obj, name):
+                obj.addProperty(prop_type, name, "Information", description)
+                App.Console.PrintMessage("{} - Migrating: adding {} property.\n".format(obj.Label, name))
+                touched = True
+
+        for name in ("Collisions", "ProblemParts", "ProblemRapids"):
+            if hasattr(obj, name):
+                obj.setEditorMode(name, 1)
+
+        if touched:
+            obj.recompute()
+
     def execute(self, obj):
+        previous_collisions = list(getattr(obj, "Collisions", []))
+        previous_parts = list(getattr(obj, "ProblemParts", []))
+        previous_rapids = list(getattr(obj, "ProblemRapids", []))
+
         if obj.Source is None:
             App.Console.PrintWarning("{} - clone has no source route. Select the source or delete the clone.\n".format(obj.Label))
-            obj.Redraw += 1
-            return
+            problems, problem_parts, problem_rapids = [], [], []
+        else:
+            try:
+                (_, _, problems, problem_parts, problem_rapids) = self.validatePosition(
+                    obj, obj.Position, obj.Mirror)
+            except Exception as error:
+                problems, problem_parts, problem_rapids = [str(error)], [], []
 
-        self.validatePosition(obj, obj.Position, obj.Mirror)
+        obj.Collisions = problems
+        obj.ProblemParts = problem_parts
+        obj.ProblemRapids = problem_rapids
+
+        if (problems != previous_collisions or problem_parts != previous_parts
+                or problem_rapids != previous_rapids):
+            for problem in problems:
+                App.Console.PrintWarning("{}: {}\n".format(obj.Label, problem))
+
         obj.Redraw += 1
 
     def onChanged(self, obj, prop):
@@ -130,9 +175,8 @@ class WireRouteClone(FoamCutBase.FoamCutBaseObject):
 
     def validatePosition(self, obj, position, mirror = None):
         '''
-        Validate a candidate position/mirror against the working area.
-        @returns tuple of transformed points (points_L, points_R)
-        Raises when the moved points leave the working area.
+        Compute transformed points and route problems for a candidate position.
+        @returns tuple (points_L, points_R, messages, problem_parts, problem_rapids)
         '''
         mirror = obj.Mirror if mirror is None else mirror
         points_L, points_R = self.transformPoints(obj, position, mirror)
@@ -143,18 +187,26 @@ class WireRouteClone(FoamCutBase.FoamCutBaseObject):
 
         planes = utilities.getWorkingPlanes(job, obj.Document)
         if planes is None or len(planes) != 2:
-            return (points_L, points_R)
+            return (points_L, points_R, [], [], [])
 
-        utilities.validateWorkingArea(points_L, points_R, planes[0], planes[1])
-        return (points_L, points_R)
+        source = self.getSourceRoute(obj)
+        breaks = WireRoute.getRouteBreaks(source)
+        parts = WireRoute.getRouteSurfaceParts(source)
+        if mirror != "None":
+            parts = [(part[0], part[1], part[2], part[3], -part[4]) for part in parts]
+
+        (problems, problem_parts, problem_rapids) = WireRoute.getRouteCollisions(
+            job, points_L, points_R, breaks, parts)
+
+        return (points_L, points_R, problems, problem_parts, problem_rapids)
 
 
 def setRoutePosition(clone, position, mirror = None):
     '''
-    Validate and apply position/mirror to a route clone.
-    Raises when the moved route leaves the working area; properties are not changed in that case.
+    Apply position/mirror to a route clone.
+    The clone is rebuilt and marked with Collisions; out-of-area positions are
+    accepted so clones follow the same non-fatal rules as original routes.
     '''
-    clone.Proxy.validatePosition(clone, position, mirror)
     clone.Position = position
     if mirror is not None:
         clone.Mirror = mirror
