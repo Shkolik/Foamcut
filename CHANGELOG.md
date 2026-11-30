@@ -3,20 +3,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
-
-### Added
-
-- Fixture support. A placed body can be used as the single fixture of a Job (`Add as fixture`), shown as a semi-transparent unpickable copy. A rotary fixture follows the table and is drawn as a ghost by Rotation objects (`ShowFixture` view option).
-- Route collision checking against the fixture on cut surfaces and rapid moves, using topology-aware primitives (splines for Path/Projection, lines for Move/Join and Enter/Exit leads/plunges). Working-area and wire-stretch problems are collected too.
-- Route and route-clone `Collisions`, `ProblemParts` and `ProblemRapids` properties; semi-transparent red problem surfaces (`ShowProblems`), warning icon and creation dialog. Geometry problems no longer abort the route; structural errors still do.
-- Scripting factory `Fixture.createFixture(job, source)`.
-
-### Changed
-
-- `WireRouteClone.setRoutePosition` no longer raises for a position outside the working area; the clone is marked with collisions like an original route.
-
-## [0.2.2] - 2026-11-29
+## [0.2.2] - 2026-11-30
 
 ### Added
 
@@ -26,10 +13,15 @@ All notable changes to this project will be documented in this file.
 - G-code export shows a confirmation dialog with the estimated run time after the file is saved.
 - Route view option `Show wire near model` draws the wire position at the model profiles instead of the working planes, so the cut can be checked against the part before cutting. It uses the same planes as the kerf compensation, including segments built from a single edge (projection, enter, exit, move). Off by default.
 - Rotation shows the foam block rotated with the part on the rotating table, so the stock position can be checked before cutting. The block follows the Job block size and position and accumulates through chained rotations. Enable it with the `Show foam block` view option or with the `RotationShowFoamBlock` workbench parameter (on by default). A rotated block that leaves the machine travel is reported in the report view.
+- Fixture support. A placed body can be used as the single fixture of a Job (`Add as fixture`), shown as a semi-transparent unpickable copy. A rotary fixture follows the table and is drawn as a ghost by Rotation objects (`ShowFixture` view option).
+- Route collision checking against the fixture on cut surfaces and rapid moves, using topology-aware primitives (splines for Path/Projection, lines for Move/Join and Enter/Exit leads/plunges). Working-area and wire-stretch problems are collected too.
+- Route and route-clone `Collisions`, `ProblemParts` and `ProblemRapids` properties; semi-transparent red problem surfaces (`ShowProblems`), warning icon and creation dialog. Geometry problems no longer abort the route; structural errors still do.
+- Scripting factory `Fixture.createFixture(job, source)`.
 
 ### Changed
 
 - `InitMachine` follows the scripting template: the module is now GUI-free domain code with the script-friendly `createMachine(doc)` factory, and the Init machine command lives in `MachineGui` next to the Job view provider.
+- `WireRouteClone.setRoutePosition` no longer raises for a position outside the working area; the clone is marked with collisions like an original route.
 
 ### Fixed
 
